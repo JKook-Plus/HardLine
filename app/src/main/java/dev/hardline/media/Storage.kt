@@ -140,21 +140,49 @@ class Storage(private val context: Context, private val settings: Settings) {
 
     /**
      * Loop recording: deletes the oldest recordings of one kind until the kind's total is under
-     * [limitBytes] (0 = no limit) and at least [reserveBytes] of storage are free.
+     * [limitBytes] (0 = no limit) and at least [reserveBytes] are free where they are saved. Files
+     * this app did not make and the one just written, [protect], are left alone.
      */
-    fun trim(motion: Boolean, limitBytes: Long, reserveBytes: Long, protect: String?) {
-        val files = list().filter { it.video && it.motion == motion && it.name != protect }.sortedBy { it.modified }.toMutableList()
-        var total = files.sumOf { it.size }
-        while (files.isNotEmpty() && ((limitBytes > 0 && total > limitBytes) || freeBytes() < reserveBytes)) {
-            val oldest = files.removeAt(0)
-            if (!delete(oldest)) break
-            total -= oldest.size
+    fun trim(motion: Boolean, limitBytes: Long, reserveBytes: Long, protect: Output?) {
+        val files = list().filter { it.video && it.motion == motion && isRecording(it.name) }.sortedBy { it.modified }
+        val kept = files.firstOrNull { it.uri == protect?.uri || it.name == protect?.name } ?: files.lastOrNull() ?: return
+        // The volume is only known through a file on it, so the file that stays is held open meanwhile.
+        open(kept).use { pfd ->
+            val free = { pfd?.fileDescriptor?.let(::freeBytes) }
+            trimOldest(files - kept, kept.size, limitBytes, reserveBytes, { it.size }, free, ::delete)
         }
     }
 
     companion object {
         const val FOLDER = "DCIM/HardLine"
         const val MOTION = "Motion"
+        private const val NO_GAIN = 50_000_000L
+        private val RECORDING = Regex("(VID|MOTION)_\\d{8}_\\d{6}_\\d{3}(_[A-Za-z0-9-]+)?( \\(\\d+\\))?\\.mp4")
+
+        /** Whether [name] is one this app gives its recordings. Phone cameras use VID_ names too, but without the milliseconds. */
+        internal fun isRecording(name: String) = RECORDING.matches(name)
+
+        /**
+         * Deletes from [oldestFirst] while the total, including [keptSize] bytes that stay, is over
+         * [limit] (0 = no limit) or less than [reserve] is [free]. Space that is unknown is no reason
+         * to delete, and neither is space that does not grow although files went away.
+         */
+        internal fun <T> trimOldest(
+            oldestFirst: List<T>, keptSize: Long, limit: Long, reserve: Long, size: (T) -> Long, free: () -> Long?, delete: (T) -> Boolean,
+        ) {
+            var total = keptSize + oldestFirst.sumOf(size)
+            var available = free()
+            var deletedInVain = 0L
+            for (item in oldestFirst) {
+                val low = available?.let { it < reserve } ?: false
+                if (!(limit > 0 && total > limit) && !(low && deletedInVain < NO_GAIN)) return
+                if (!delete(item)) return
+                total -= size(item)
+                val before = available
+                available = free()
+                deletedInVain = if (before != null && available != null && available > before) 0 else deletedInVain + size(item)
+            }
+        }
 
         /** Free space on the volume of an open file, or null if it is not known. */
         internal fun freeBytes(fd: FileDescriptor): Long? =

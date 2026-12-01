@@ -12,6 +12,8 @@ may change behaviour or settings.
 - When the storage filled up or was removed, the app kept showing REC and recorded nothing. It now
   stops and says so, or makes room when loop recording is on. A file that cannot be finished is kept
   instead of deleted, and is not uploaded.
+- Loop recording deleted videos in the chosen folder that HardLine had not made, checked the free
+  space of the phone instead of the memory card, and could delete the file it had just finished.
 
 ## [0.1.0] - 2026-10-09
 
