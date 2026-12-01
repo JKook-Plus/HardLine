@@ -128,6 +128,7 @@ object Keys {
     val ftpUploadMotion = Pref("ftp_upload_motion", false)
     val ftpUploadManual = Pref("ftp_upload_manual", false)
     val ftpDeleteAfterUpload = Pref("ftp_delete_after_upload", false)
+    val ftpAnyCertificate = Pref("ftp_any_certificate", false)
 
     // Buttons
     val cameraButtonAction = Pref("camera_button_action", 3)   // 0 none, 1 record, 2 burst, 3 one picture

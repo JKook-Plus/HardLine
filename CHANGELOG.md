@@ -6,6 +6,13 @@ may change behaviour or settings.
 
 ## [Unreleased]
 
+### Changed
+
+- FTPS, RTMPS and mail with STARTTLS or SSL/TLS now refuse a server whose certificate is not trusted or
+  is for another name, and STARTTLS no longer falls back to plain text. For your own FTPS server with a
+  self-signed certificate, turn on "Accept any certificate" in the FTP settings. Certificates that were
+  installed on the phone by hand do not count as trusted.
+
 ### Fixed
 
 - A recording made after one that was stopped while paused lost its picture timing, or was lost entirely.

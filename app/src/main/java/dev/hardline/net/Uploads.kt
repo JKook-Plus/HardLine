@@ -5,7 +5,9 @@ import dev.hardline.core.Settings
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPSClient
+import org.apache.commons.net.util.TrustManagerUtils
 import java.io.InputStream
+import java.net.Socket
 import java.net.URI
 import java.security.cert.CertificateException
 import java.util.Properties
@@ -22,6 +24,7 @@ import javax.mail.internet.MimeMultipart
 import javax.mail.util.ByteArrayDataSource
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
 
 /** How an upload went. [confirmed] means that the server reported the size of the file that was sent. */
 class UploadResult(val failure: String?, val confirmed: Boolean)
@@ -31,14 +34,16 @@ object FtpUploader {
     private fun connect(settings: Settings): Pair<FTPClient, String> {
         val uri = URI(settings[Keys.ftpUrl].trim())
         val secure = uri.scheme.equals("ftps", true)
-        val client = if (secure) ftpsClient() else FTPClient()
+        val client = if (secure) ftpsClient(settings[Keys.ftpAnyCertificate]) else FTPClient()
         client.connectTimeout = 10_000
         try {
             client.connect(uri.host, if (uri.port > 0) uri.port else 21)
         } catch (e: SSLHandshakeException) {
             runCatching { client.disconnect() }
-            throw if (generateSequence<Throwable>(e) { it.cause }.take(10).any { it is CertificateException }) e
-            else IllegalStateException("${e.message}. The server may not offer TLS 1.2, which FTPS needs.", e)
+            throw IllegalStateException(
+                if (refusedCertificate(e)) "$CERTIFICATE If it is your own server, turn on \"Accept any certificate\" in the FTP settings."
+                else "${e.message}. The server may not offer TLS 1.2, which FTPS needs.", e,
+            )
         }
         client.soTimeout = 30_000
         val user = settings[Keys.ftpUser].ifEmpty { "anonymous" }
@@ -53,8 +58,11 @@ object FtpUploader {
      * TLS 1.3 servers send session tickets over the data connection, which commons-net never reads.
      * Closing a connection with unread data resets it, and the end of the upload is lost.
      */
-    internal fun ftpsClient() = FTPSClient().apply {
+    internal fun ftpsClient(anyCertificate: Boolean) = (if (anyCertificate) FTPSClient() else StrictFtpsClient()).apply {
         enabledProtocols = SSLContext.getDefault().defaultSSLParameters.protocols.filter { it != "TLSv1.3" }.toTypedArray()
+        // Null stands for the trust manager of the system. The default of commons-net trusts every server.
+        trustManager = if (anyCertificate) TrustManagerUtils.getAcceptAllTrustManager() else null
+        isEndpointCheckingEnabled = !anyCertificate
     }
 
     internal fun store(client: FTPClient, name: String, data: InputStream, size: Long): UploadResult {
@@ -96,23 +104,51 @@ object FtpUploader {
     }.getOrElse { UploadResult(reason(it), false) }
 }
 
+/** commons-net compares the name on the control connection only, so the data connection must show the same certificate. */
+private class StrictFtpsClient : FTPSClient() {
+    override fun _openDataConnection_(command: String, arg: String?): Socket? {
+        val data = super._openDataConnection_(command, arg) ?: return null
+        if (!sameServer(_socket_ as? SSLSocket, data as? SSLSocket)) {
+            data.close()
+            throw SSLHandshakeException("The data connection leads to another server").apply { initCause(CertificateException()) }
+        }
+        return data
+    }
+}
+
+/** Whether both connections ended their handshake with the same certificate. */
+internal fun sameServer(control: SSLSocket?, data: SSLSocket?): Boolean =
+    control != null && data != null && control.session.peerCertificates.first() == data.session.peerCertificates.first()
+
+private const val CERTIFICATE = "The certificate of the server is not trusted, has expired or is for another name."
+
+/** Whether [e] comes from a refused certificate. JavaMail reports a wrong name as a plain IOException. */
+internal fun refusedCertificate(e: Throwable) = generateSequence(e) { it.cause }.take(10)
+    .any { it is CertificateException || it.message?.startsWith("Can't verify identity of server") == true }
+
 /** What to tell the user about [e]. */
-internal fun reason(e: Throwable): String = e.message ?: e.javaClass.simpleName
+internal fun reason(e: Throwable): String = if (refusedCertificate(e) && e !is IllegalStateException) CERTIFICATE else e.message ?: e.javaClass.simpleName
 
 /** Sends notification e-mails through the SMTP server from settings. */
 object Mailer {
-    private fun session(settings: Settings): Session {
-        val security = settings[Keys.smtpSecurity]
-        val props = Properties().apply {
-            put("mail.smtp.host", settings[Keys.smtpServer].trim())
-            put("mail.smtp.port", settings[Keys.smtpPort].toString())
+    internal fun properties(server: String, port: Int, security: Int, signIn: Boolean) =
+        Properties().apply {
+            put("mail.smtp.host", server)
+            put("mail.smtp.port", port.toString())
             put("mail.smtp.connectiontimeout", "10000")
             put("mail.smtp.timeout", "20000")
-            put("mail.smtp.auth", settings[Keys.smtpUser].isNotEmpty().toString())
-            if (security == 1) put("mail.smtp.starttls.enable", "true")
+            put("mail.smtp.auth", signIn.toString())
+            if (security == 1) {
+                put("mail.smtp.starttls.enable", "true")
+                put("mail.smtp.starttls.required", "true")
+            }
             if (security == 2) put("mail.smtp.ssl.enable", "true")
+            put("mail.smtp.ssl.checkserveridentity", "true")
         }
+
+    private fun session(settings: Settings): Session {
         val user = settings[Keys.smtpUser]
+        val props = properties(settings[Keys.smtpServer].trim(), settings[Keys.smtpPort], settings[Keys.smtpSecurity], user.isNotEmpty())
         val password = settings[Keys.smtpPassword]
         return Session.getInstance(props, object : Authenticator() {
             override fun getPasswordAuthentication() = PasswordAuthentication(user, password)
@@ -137,5 +173,5 @@ object Mailer {
             setContent(body)
         }
         Transport.send(message)
-    }.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+    }.exceptionOrNull()?.let(::reason)
 }

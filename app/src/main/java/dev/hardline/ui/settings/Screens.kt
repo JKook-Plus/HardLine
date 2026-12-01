@@ -633,7 +633,11 @@ private fun MailSettings(c: CameraController) {
     Section("Mail account")
     TextPref(s, Keys.mailTo, "Send to", keyboard = KeyboardType.Email, validate = { if (it.isBlank() || '@' in it) null else "Enter an e-mail address" })
     TextPref(s, Keys.smtpServer, "Outgoing mail server (SMTP)", keyboard = KeyboardType.Uri)
-    ChoicePref(s, Keys.smtpSecurity, "Security", listOf(0 to "None", 1 to "STARTTLS", 2 to "SSL/TLS"), onChanged = { s[Keys.smtpPort] = listOf(25, 587, 465)[it] })
+    ChoicePref(
+        s, Keys.smtpSecurity, "Security", listOf(0 to "None", 1 to "STARTTLS", 2 to "SSL/TLS"),
+        note = "With STARTTLS or SSL/TLS, the certificate must be for the server name you entered. An IP address does not work.",
+        onChanged = { s[Keys.smtpPort] = listOf(25, 587, 465)[it] },
+    )
     NumberPref(s, Keys.smtpPort, "Port", 1..65535) { "$it" }
     TextPref(s, Keys.smtpUser, "User name", keyboard = KeyboardType.Email)
     TextPref(s, Keys.smtpPassword, "Password", secret = true)
@@ -656,6 +660,10 @@ private fun FtpSettings(c: CameraController) {
     )
     TextPref(s, Keys.ftpUser, "User name", empty = "anonymous")
     TextPref(s, Keys.ftpPassword, "Password", secret = true)
+    SwitchPref(
+        s, Keys.ftpAnyCertificate, "Accept any certificate",
+        "For your own FTPS server. Someone on the network could then pose as it and read the password",
+    )
     CheckRow("Test the connection", "Signs in and opens the folder", "The server accepted the sign-in and the folder exists.") { FtpUploader.verify(s) }
     Section("Upload")
     SwitchPref(s, Keys.ftpUploadManual, "Recordings", "Each finished recording is copied to the server")
