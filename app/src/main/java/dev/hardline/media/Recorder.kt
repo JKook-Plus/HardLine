@@ -137,7 +137,15 @@ class Recorder(
         publish(force = true)
     }
 
-    override fun onVideoConfig(config: VideoConfig) = synchronized(lock) { videoConfig = config }
+    override fun onVideoConfig(config: VideoConfig): Unit = synchronized(lock) {
+        // A track keeps the format it was made with, so another codec or size needs another file.
+        if (muxer != null && videoConfig?.fits(config) == false) {
+            closeFile()
+            video.requestKeyFrame()
+        }
+        videoConfig = config
+    }
+
     override fun onAudioConfig(config: AudioConfig) = synchronized(lock) { audioConfig = config }
 
     private fun openFile(mayTrim: Boolean = true): Boolean {

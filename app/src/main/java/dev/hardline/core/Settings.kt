@@ -219,6 +219,16 @@ class Settings(context: Context) {
         return l
     }
 
+    private val forever = ArrayList<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    /**
+     * Like [onChange], for a listener that stays as long as the app. The preferences hold listeners
+     * weakly, and a field that is never read does not survive R8, so this keeps the reference.
+     */
+    fun onChangeForever(listener: (String?) -> Unit) {
+        forever += onChange(listener)
+    }
+
     /** Per-device saved state (format, control values, view orientation), keyed by USB identity. */
     fun deviceState(deviceKey: String): JSONObject =
         runCatching { JSONObject(prefs.getString("device:$deviceKey", "{}")!!) }.getOrDefault(JSONObject())

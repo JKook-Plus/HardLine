@@ -16,6 +16,9 @@ may change behaviour or settings.
   space of the phone instead of the memory card, and could delete the file it had just finished.
 - On Android 8 to 10 the app crashed when location was switched on or off while the position or speed
   was shown or saved in pictures.
+- In release builds, changes to sound, overlay, inset and encoder settings stopped taking effect after a
+  while, until the app was restarted.
+- Changing the video codec during a recording spoiled the rest of the file. It now starts a new file.
 
 ## [0.1.0] - 2026-10-09
 
