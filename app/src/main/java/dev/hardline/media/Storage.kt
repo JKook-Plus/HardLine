@@ -8,10 +8,12 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
+import android.system.Os
 import androidx.documentfile.provider.DocumentFile
 import dev.hardline.core.Keys
 import dev.hardline.core.Settings
 import java.io.File
+import java.io.FileDescriptor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,7 +28,7 @@ class Storage(private val context: Context, private val settings: Settings) {
             if (finished) return
             finished = true
             runCatching { descriptor.close() }
-            onFinish(keep)
+            runCatching { onFinish(keep) }
         }
     }
 
@@ -153,5 +155,9 @@ class Storage(private val context: Context, private val settings: Settings) {
     companion object {
         const val FOLDER = "DCIM/HardLine"
         const val MOTION = "Motion"
+
+        /** Free space on the volume of an open file, or null if it is not known. */
+        internal fun freeBytes(fd: FileDescriptor): Long? =
+            runCatching { Os.fstatvfs(fd) }.getOrNull()?.takeIf { it.f_blocks > 0 }?.let { it.f_bavail * it.f_frsize }
     }
 }
