@@ -3,7 +3,7 @@
 ## What you need
 
 - JDK 17 or newer. Releases are built with JDK 21.
-- The Android SDK with platform 36. Set `ANDROID_HOME`, or put `sdk.dir=/path/to/sdk` in
+- The Android SDK with platform 37.1. Set `ANDROID_HOME`, or put `sdk.dir=/path/to/sdk` in
   `local.properties`.
 - `bash`, `curl`, `tar` and `patch`.
 
