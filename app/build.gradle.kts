@@ -3,7 +3,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -15,15 +14,16 @@ val keystoreProps = Properties().apply {
 
 android {
     namespace = "dev.hardline"
-    compileSdk = 36
+    compileSdk = 37
+    compileSdkMinor = 1
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "dev.hardline"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
     }
@@ -89,7 +89,7 @@ kotlin {
 }
 
 // libusb and libuvc are not committed: fetch them before anything compiles.
-val fetchNativeDeps by tasks.registering(Exec::class) {
+val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
     description = "Downloads libusb and libuvc into third_party/ and applies the patches."
     group = "build setup"
     val script = rootProject.file("scripts/fetch-deps.sh")
