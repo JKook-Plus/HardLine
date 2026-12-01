@@ -19,6 +19,9 @@ may change behaviour or settings.
 - In release builds, changes to sound, overlay, inset and encoder settings stopped taking effect after a
   while, until the app was restarted.
 - Changing the video codec during a recording spoiled the rest of the file. It now starts a new file.
+- A USB audio device that could not be started was opened and closed without end, which could crash the
+  app. It is now tried once, until it is plugged in again or picked by hand.
+- Exit with a USB microphone in use opened the microphone again and kept the app running.
 
 ## [0.1.0] - 2026-10-09
 
