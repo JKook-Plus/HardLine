@@ -14,6 +14,9 @@ class UsbSession private constructor(
 ) {
     @Volatile private var closed = false
 
+    /** Starting, stopping and closing must not overlap: native code frees what the others use. */
+    private val audioLock = Any()
+
     val key: String = "%04X-%04X".format(device.vendorId, device.productId)
     val displayName: String = device.productName?.takeIf { it.isNotBlank() } ?: "USB device $key"
     val hasVideo: Boolean get() = description.streams.any { it.formats.isNotEmpty() }
@@ -30,13 +33,13 @@ class UsbSession private constructor(
     }
 
     /** Returns the sample rate in use, or null with the reason in [UsbNative.lastError]. */
-    fun startAudio(wantedRate: Int, listener: AudioListener): Int? {
+    fun startAudio(wantedRate: Int, listener: AudioListener): Int? = synchronized(audioLock) {
         if (closed) return null
         val r = UsbNative.startAudio(handle, wantedRate, listener)
-        return if (r > 0) r else null
+        if (r > 0) r else null
     }
 
-    fun stopAudio() {
+    fun stopAudio(): Unit = synchronized(audioLock) {
         if (!closed) UsbNative.stopAudio(handle)
     }
 
@@ -80,8 +83,7 @@ class UsbSession private constructor(
         return UsbNative.control(handle, unit, c.selector, UVC_SET_CUR, buf) >= 0
     }
 
-    @Synchronized
-    fun close() {
+    fun close(): Unit = synchronized(audioLock) {
         if (closed) return
         closed = true
         UsbNative.close(handle)
