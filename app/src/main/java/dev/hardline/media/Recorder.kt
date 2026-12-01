@@ -155,7 +155,7 @@ class Recorder(
         if (free != null && free < MIN_FREE) {
             out.finish(keep = false)
             if (mayTrim && settings[if (motion) Keys.motionLoopRecording else Keys.loopRecording]) {
-                trim()
+                trim(null)
                 return openFile(mayTrim = false)
             }
             openFailed = true
@@ -187,8 +187,9 @@ class Recorder(
         }
     }
 
-    private fun closeFile() {
-        val m = muxer ?: return
+    /** Returns the file if it was kept. */
+    private fun closeFile(): Storage.Output? {
+        val m = muxer ?: return null
         val out = output
         muxer = null
         output = null
@@ -196,9 +197,10 @@ class Recorder(
         runCatching { m.release() }
         // A file that could not be finished is kept, because it may still be repaired, but it is not uploaded.
         out?.finish(keep = segmentBytes > 0)
-        if (out == null || segmentBytes == 0L) return
+        if (out == null || segmentBytes == 0L) return null
         // Stopping can succeed without the index when an earlier write has failed.
         if (stopped && !writeFailed) onFileFinished(out.name, out.uri, motion) else onError("${out.name} could not be finished and may not play.")
+        return out
     }
 
     /** Whether the file can take more. Android 8 to 10 do not report failed writes, so space and size are checked as well. */
@@ -219,9 +221,9 @@ class Recorder(
     /** Ends a file that cannot grow any further and goes on in a new one, for which loop mode makes room. */
     private fun recover(): Boolean {
         val retry = segmentBytes > MIN_SEGMENT || segmentBytes == bytes && bytes > 0
-        closeFile()
+        val finished = closeFile()
         if (retry) {
-            trim()
+            trim(finished)
             if (openFile()) {
                 video.requestKeyFrame()
                 return true
@@ -244,8 +246,7 @@ class Recorder(
             }
             if (!failed && split && packet.key) {
                 split = false
-                closeFile()
-                trim()
+                trim(closeFile())
                 if (!openFile()) failed = true
             }
             if (!failed) {
@@ -290,12 +291,12 @@ class Recorder(
         }
     }
 
-    /** Loop recording: make room before the next segment. */
-    private fun trim() {
+    /** Loop recording: make room before the next segment, without touching the one just [finished]. */
+    private fun trim(finished: Storage.Output?) {
         val loop = settings[if (motion) Keys.motionLoopRecording else Keys.loopRecording]
         if (!loop) return
         val limitGb = settings[if (motion) Keys.motionSpaceLimitGb else Keys.spaceLimitGb]
-        storage.trim(motion, limitGb * 1_000_000_000L, 500_000_000L, output?.name)
+        storage.trim(motion, limitGb * 1_000_000_000L, 500_000_000L, finished)
     }
 
     private fun publish(force: Boolean) {
