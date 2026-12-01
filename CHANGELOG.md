@@ -22,6 +22,8 @@ may change behaviour or settings.
 - A USB audio device that could not be started was opened and closed without end, which could crash the
   app. It is now tried once, until it is plugged in again or picked by hand.
 - Exit with a USB microphone in use opened the microphone again and kept the app running.
+- FTPS uploads to servers with TLS 1.3 arrived incomplete and were reported as uploaded. FTPS now
+  leaves out TLS 1.3, and a file is only deleted from the phone when the server confirms its size.
 
 ## [0.1.0] - 2026-10-09
 

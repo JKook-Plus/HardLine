@@ -44,6 +44,7 @@ import dev.hardline.media.VideoCodec
 import dev.hardline.media.VideoEncoder
 import dev.hardline.media.VideoIngest
 import dev.hardline.net.FtpUploader
+import dev.hardline.net.UploadResult
 import dev.hardline.net.Mailer
 import dev.hardline.net.Publisher
 import dev.hardline.net.PushTarget
@@ -688,12 +689,13 @@ class CameraController(val app: Application) {
         scope.launch(Dispatchers.IO) {
             val entry = storage.list().firstOrNull { it.name == name } ?: return@launch
             val descriptor = storage.open(entry)
-            val failure = if (descriptor == null) "file not found"
-            else descriptor.use { pfd -> FileInputStream(pfd.fileDescriptor).use { FtpUploader.upload(settings, name, it) } }
+            val result = if (descriptor == null) UploadResult("file not found", false)
+            else descriptor.use { pfd -> FileInputStream(pfd.fileDescriptor).use { FtpUploader.upload(settings, name, it, pfd.statSize) } }
             when {
-                failure != null -> messages.tryEmit("FTP upload failed: $failure")
-                settings[Keys.ftpDeleteAfterUpload] -> storage.delete(entry)
-                else -> messages.tryEmit("Uploaded $name")
+                result.failure != null -> messages.tryEmit("FTP upload failed: ${result.failure}")
+                !settings[Keys.ftpDeleteAfterUpload] -> messages.tryEmit("Uploaded $name")
+                result.confirmed -> storage.delete(entry)
+                else -> messages.tryEmit("Uploaded $name. It stays on the phone, because its size on the server could not be checked.")
             }
         }
     }
