@@ -45,11 +45,7 @@ class Recorder(
     private var audioTrack = -1
     private var needKey = true
     private var split = false
-    private var baseUs = 0L
-    private var gapUs = 0L
-    private var gapStartUs = 0L
-    private var lastVideoUs = -1L
-    private var lastAudioUs = -1L
+    private val timeline = SegmentTimeline()
     private var bytes = 0L
     private var segmentBytes = 0L
     private var segmentStartMs = 0L
@@ -71,8 +67,10 @@ class Recorder(
             pausedTotalMs = 0
             bytes = 0
             openFailed = false
+            split = false
             videoConfig = null
             audioConfig = null
+            timeline.reset()
             state.value = RecordingState(startedMs, 0, false, motion, "")
         }
         video.subscribe(this)
@@ -132,10 +130,8 @@ class Recorder(
             muxer = m
             output = out
             needKey = true
-            lastVideoUs = -1
-            lastAudioUs = -1
+            timeline.reset()
             segmentBytes = 0
-            gapUs = 0
             segmentStartMs = SystemClock.elapsedRealtime()
             publish(force = true)
             true
@@ -164,7 +160,7 @@ class Recorder(
         synchronized(lock) {
             if (!active) return
             if (paused) {
-                if (gapStartUs == 0L) gapStartUs = packet.ptsUs
+                timeline.pause(packet.ptsUs)
                 return
             }
             if (muxer == null && !openFile()) {
@@ -180,15 +176,9 @@ class Recorder(
                 if (needKey) {
                     if (!packet.key) return
                     needKey = false
-                    if (lastVideoUs < 0) baseUs = packet.ptsUs
-                    if (gapStartUs != 0L) {
-                        gapUs += packet.ptsUs - gapStartUs
-                        gapStartUs = 0
-                    }
+                    timeline.resume(packet.ptsUs)
                 }
-                val pts = maxOf(packet.ptsUs - baseUs - gapUs, lastVideoUs + 1)
-                lastVideoUs = pts
-                write(videoTrack, packet.data, pts, packet.key)
+                write(videoTrack, packet.data, timeline.video(packet.ptsUs), packet.key)
                 val now = SystemClock.elapsedRealtime()
                 val minutes = settings[if (motion) Keys.motionSegmentMinutes else Keys.segmentMinutes]
                 if (!split && ((minutes > 0 && now - segmentStartMs >= minutes * 60_000L) || (settings[Keys.fourGbLimit] && segmentBytes > FAT32_GUARD))) {
@@ -203,9 +193,8 @@ class Recorder(
 
     override fun onAudioPacket(packet: AudioPacket): Unit = synchronized(lock) {
         if (!active || paused || muxer == null || needKey || audioTrack < 0) return
-        val pts = maxOf(packet.ptsUs - baseUs - gapUs, lastAudioUs + 1)
+        val pts = timeline.audio(packet.ptsUs)
         if (pts < 0) return
-        lastAudioUs = pts
         write(audioTrack, packet.data, pts, true)
     }
 
