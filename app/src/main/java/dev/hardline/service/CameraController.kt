@@ -620,6 +620,9 @@ class CameraController(val app: Application) {
     private fun onMotion() {
         lastMotionAt = System.currentTimeMillis()
         if (!motionEnabled.value || recorder.isRecording) return
+        // A recording that just failed would fail again, many times a second.
+        val failed = recorder.failedAt
+        if (failed != 0L && SystemClock.elapsedRealtime() - failed < settings[Keys.motionTimeoutSeconds] * 1000L) return
         scope.launch {
             if (recorder.isRecording || !motionEnabled.value) return@launch
             recorder.start(motion = true)

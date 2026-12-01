@@ -9,6 +9,9 @@ may change behaviour or settings.
 ### Fixed
 
 - A recording made after one that was stopped while paused lost its picture timing, or was lost entirely.
+- When the storage filled up or was removed, the app kept showing REC and recorded nothing. It now
+  stops and says so, or makes room when loop recording is on. A file that cannot be finished is kept
+  instead of deleted, and is not uploaded.
 
 ## [0.1.0] - 2026-10-09
 
