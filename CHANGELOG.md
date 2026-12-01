@@ -14,6 +14,8 @@ may change behaviour or settings.
   instead of deleted, and is not uploaded.
 - Loop recording deleted videos in the chosen folder that HardLine had not made, checked the free
   space of the phone instead of the memory card, and could delete the file it had just finished.
+- On Android 8 to 10 the app crashed when location was switched on or off while the position or speed
+  was shown or saved in pictures.
 
 ## [0.1.0] - 2026-10-09
 
