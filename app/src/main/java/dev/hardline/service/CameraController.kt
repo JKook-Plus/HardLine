@@ -149,7 +149,6 @@ class CameraController(val app: Application) {
     private var lastMotionAt = 0L
     private var motionWatch: Job? = null
     private var talkPlayer: MediaPlayer? = null
-    private var settingsListener: Any? = null
     private val ejected = HashSet<String>()
     private var cameraButtonDown = false
     private var stallWatch: Job? = null
@@ -197,7 +196,7 @@ class CameraController(val app: Application) {
         overlays.onLayout = { w, h -> phoneCamera.layout(w, h); screenInset.layout(w, h) }
         scope.launch { pipeline.outputSize.collect { refreshEncoders() } }
         scope.launch { recorder.state.collect { updateNotification() } }
-        settingsListener = settings.onChange { key -> scope.launch { onSettingChanged(key) } }
+        settings.onChangeForever { key -> scope.launch { onSettingChanged(key) } }
     }
 
     private fun onSettingChanged(key: String?) {
