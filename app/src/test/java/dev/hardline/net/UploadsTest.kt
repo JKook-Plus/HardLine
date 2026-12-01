@@ -6,9 +6,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.security.cert.CertificateException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
 class UploadsTest {
@@ -74,8 +80,52 @@ class UploadsTest {
     @Test
     fun ftpsDoesNotOfferTls13() {
         val protocols = FTPSClient::class.java.getDeclaredMethod("getProtocols").apply { isAccessible = true }
-            .invoke(FtpUploader.ftpsClient()) as Array<*>
+            .invoke(FtpUploader.ftpsClient(anyCertificate = false)) as Array<*>
         assertFalse("TLSv1.3" in protocols)
         assertEquals(true, "TLSv1.2" in protocols)
+    }
+
+    @Test
+    fun ftpsChecksTheCertificateUnlessToldOtherwise() {
+        val strict = FtpUploader.ftpsClient(anyCertificate = false)
+        assertNull(strict.trustManager)
+        assertTrue(strict.isEndpointCheckingEnabled)
+        val lax = FtpUploader.ftpsClient(anyCertificate = true)
+        assertNotNull(lax.trustManager)
+        assertFalse(lax.isEndpointCheckingEnabled)
+    }
+
+    /** Without PROT P, or with an attacker in between, the data connection is not the same TLS server. */
+    @Test
+    fun anUnencryptedDataConnectionIsAnotherServer() {
+        (SSLSocketFactory.getDefault().createSocket() as SSLSocket).use { control ->
+            assertFalse(sameServer(control, null))
+            assertFalse(sameServer(null, control))
+        }
+    }
+
+    @Test
+    fun startTlsIsNeverSkipped() {
+        val p = Mailer.properties("mail.example", 587, 1, true)
+        assertEquals("true", p["mail.smtp.starttls.required"])
+        assertEquals("true", p["mail.smtp.ssl.checkserveridentity"])
+        assertEquals(null, Mailer.properties("mail.example", 25, 0, true)["mail.smtp.starttls.required"])
+        assertEquals("true", Mailer.properties("mail.example", 465, 2, true)["mail.smtp.ssl.enable"])
+    }
+
+    @Test
+    fun rtmpsComparesTheServerName() {
+        (SSLSocketFactory.getDefault().createSocket() as SSLSocket).use {
+            it.checkServerName()
+            assertEquals("HTTPS", it.sslParameters.endpointIdentificationAlgorithm)
+        }
+    }
+
+    @Test
+    fun aRefusedCertificateIsExplained() {
+        val refused = SSLHandshakeException("no").apply { initCause(CertificateException("no")) }
+        val wrongName = RuntimeException("Could not connect to SMTP host", IOException("Can't verify identity of server: mail.example"))
+        for (e in listOf(refused, wrongName)) assertTrue(reason(e).startsWith("The certificate of the server"))
+        assertEquals("Login refused", reason(IllegalStateException("Login refused")))
     }
 }
