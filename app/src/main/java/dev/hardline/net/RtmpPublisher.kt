@@ -14,6 +14,7 @@ import java.net.URI
 import java.security.SecureRandom
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /** A saved live-streaming destination. */
@@ -81,7 +82,7 @@ class RtmpPublisher(private val c: CameraController, override val target: PushTa
             } catch (e: Exception) {
                 if (!running) break
                 Log.w(TAG, "push failed: ${e.message}")
-                status.value = "Reconnecting (${e.message ?: e.javaClass.simpleName})"
+                status.value = "Reconnecting (${reason(e)})"
             }
             attempt++
             if (running) runCatching { Thread.sleep(3000) }
@@ -102,6 +103,7 @@ class RtmpPublisher(private val c: CameraController, override val target: PushTa
         s.connect(InetSocketAddress(uri.host, port), 8000)
         s.tcpNoDelay = true
         s.soTimeout = 15_000
+        if (s is SSLSocket) s.checkServerName()
         val out = s.getOutputStream().buffered(65536)
         val input = DataInputStream(s.getInputStream().buffered())
 
@@ -255,4 +257,9 @@ class RtmpPublisher(private val c: CameraController, override val target: PushTa
         private const val TAG = "RtmpPublisher"
         private const val CHUNK = 4096
     }
+}
+
+/** A plain SSLSocket accepts a trusted certificate for any name; this makes the handshake compare the name as well. */
+internal fun SSLSocket.checkServerName() {
+    sslParameters = sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
 }

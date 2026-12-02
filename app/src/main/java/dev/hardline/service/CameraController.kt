@@ -44,6 +44,7 @@ import dev.hardline.media.VideoCodec
 import dev.hardline.media.VideoEncoder
 import dev.hardline.media.VideoIngest
 import dev.hardline.net.FtpUploader
+import dev.hardline.net.UploadResult
 import dev.hardline.net.Mailer
 import dev.hardline.net.Publisher
 import dev.hardline.net.PushTarget
@@ -144,12 +145,17 @@ class CameraController(val app: Application) {
     val projectionActive = MutableStateFlow(false)
     val screenInsetActive = MutableStateFlow(false)
     private var audioSession: UsbSession? = null
+    // Main thread only.
+    private var audioDeviceOpening = false
+    private var cameraAudioStarting = false
+    private var exiting = false
+    /** USB audio devices that could not be started. They are not tried again until they are plugged in again or picked by hand. */
+    private val failedAudioDevices = HashSet<String>()
     private var ingest: VideoIngest? = null
     private val compressedListeners = CopyOnWriteArrayList<(PixelKind, ByteArray, Int, Long) -> Unit>()
     private var lastMotionAt = 0L
     private var motionWatch: Job? = null
     private var talkPlayer: MediaPlayer? = null
-    private var settingsListener: Any? = null
     private val ejected = HashSet<String>()
     private var cameraButtonDown = false
     private var stallWatch: Job? = null
@@ -167,7 +173,7 @@ class CameraController(val app: Application) {
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     refreshDevices()
-                    device?.let { ejected -= it.deviceName }
+                    device?.let { ejected -= it.deviceName; failedAudioDevices -= it.deviceName }
                     if (device != null && device.deviceName == audioSession?.device?.deviceName) closeAudioDevice()
                     if (device != null && device.deviceName == session.value?.device?.deviceName) {
                         close()
@@ -197,14 +203,15 @@ class CameraController(val app: Application) {
         overlays.onLayout = { w, h -> phoneCamera.layout(w, h); screenInset.layout(w, h) }
         scope.launch { pipeline.outputSize.collect { refreshEncoders() } }
         scope.launch { recorder.state.collect { updateNotification() } }
-        settingsListener = settings.onChange { key -> scope.launch { onSettingChanged(key) } }
+        settings.onChangeForever { key -> scope.launch { onSettingChanged(key) } }
     }
 
     private fun onSettingChanged(key: String?) {
         when (key) {
             Keys.deinterlace.key -> { pipeline.deinterlace = settings[Keys.deinterlace] == 1; pipeline.refresh() }
             Keys.insetCamera.key, Keys.insetQuality.key -> applyInsets()
-            Keys.usbAudioInput.key, Keys.useMicrophone.key, Keys.mixMicWithUsb.key, Keys.mixSystemAudio.key, Keys.preferExternalUsbAudio.key,
+            Keys.usbAudioInput.key, Keys.preferExternalUsbAudio.key -> { failedAudioDevices.clear(); updateAudio() }
+            Keys.useMicrophone.key, Keys.mixMicWithUsb.key, Keys.mixSystemAudio.key,
             Keys.audioPlayback.key, Keys.backgroundAudioPlayback.key, Keys.volumeLimit.key, Keys.usbGain.key, Keys.micGain.key, Keys.systemGain.key -> updateAudio()
             Keys.recordCodec.key, Keys.customRecordBitrate.key, Keys.recordBitrateMbps.key, Keys.hardwareEncoder.key, Keys.h264Profile.key,
             Keys.customH264Bitrate.key, Keys.h264BitrateMbps.key, Keys.h264KeyframeSeconds.key, Keys.customHevcBitrate.key, Keys.hevcBitrateMbps.key,
@@ -235,8 +242,13 @@ class CameraController(val app: Application) {
             }
             return
         }
-        if (!UsbSession.isVideo(device)) return openAudioDevice(device)
+        if (!UsbSession.isVideo(device)) {
+            failedAudioDevices -= device.deviceName
+            exiting = false
+            return openAudioDevice(device)
+        }
         ejected -= device.deviceName
+        exiting = false
         scope.launch {
             lock.withLock {
                 if (session.value?.device?.deviceName == device.deviceName) return@withLock
@@ -493,16 +505,14 @@ class CameraController(val app: Application) {
     /** Starts and stops audio inputs so they match the settings, permissions and attached devices. */
     fun updateAudio() {
         val s = session.value
-        val external = devices.value.firstOrNull { UsbSession.isAudio(it) && !UsbSession.isVideo(it) && usb.hasPermission(it) }
+        val external = devices.value.firstOrNull {
+            UsbSession.isAudio(it) && !UsbSession.isVideo(it) && usb.hasPermission(it) && it.deviceName !in failedAudioDevices
+        }
         if (settings[Keys.usbAudioInput] && settings[Keys.preferExternalUsbAudio] && external != null && audioSession == null) openAudioDevice(external)
         val cameraAudio = settings[Keys.usbAudioInput] && s?.hasAudio == true && audioSession == null
-        if (cameraAudio && !audio.usbActive) {
-            scope.launch(Dispatchers.IO) {
-                if (s!!.startAudio(AudioEngine.RATE, audio.usbListener) != null) audio.setUsbActive(true)
-                aac.refresh(); opus.refresh()
-            }
-        } else if (!settings[Keys.usbAudioInput] && audio.usbActive) {
-            s?.stopAudio()
+        if (cameraAudio && !audio.usbActive) startCameraAudio(s!!)
+        else if (!settings[Keys.usbAudioInput] && audio.usbActive) {
+            if (s != null) scope.launch(Dispatchers.IO) { s.stopAudio() }
             closeAudioDevice()
             audio.setUsbActive(false)
         }
@@ -525,24 +535,56 @@ class CameraController(val app: Application) {
         opus.refresh()
     }
 
-    private fun openAudioDevice(device: UsbDevice) {
-        if (audioSession != null) return
-        scope.launch(Dispatchers.IO) {
-            val s = UsbSession.open(usb, device).getOrNull()
-            if (s == null || !s.hasAudio) {
-                s?.close()
-                messages.tryEmit("${device.productName ?: "The USB audio device"} could not be opened")
-                return@launch
+    private fun startCameraAudio(s: UsbSession) {
+        if (cameraAudioStarting || audioDeviceOpening) return
+        cameraAudioStarting = true
+        scope.launch {
+            val started = withContext(Dispatchers.IO) { s.startAudio(AudioEngine.RATE, audio.usbListener) != null }
+            // The camera, the audio device or the setting may have changed meanwhile.
+            val current = session.value === s && audioSession == null && !audioDeviceOpening && settings[Keys.usbAudioInput]
+            if (started && !current) withContext(Dispatchers.IO) { s.stopAudio() }
+            cameraAudioStarting = false
+            if (started && current) {
+                audio.setUsbActive(true)
+                aac.refresh(); opus.refresh()
             }
-            session.value?.stopAudio()
-            audio.setUsbActive(false)
-            if (s.startAudio(AudioEngine.RATE, audio.usbListener) != null) {
+            if (session.value !== s || started && !current) updateAudio()
+        }
+    }
+
+    private fun openAudioDevice(device: UsbDevice) {
+        if (audioSession != null || audioDeviceOpening || exiting) return
+        audioDeviceOpening = true
+        scope.launch {
+            val s = withContext(Dispatchers.IO) { UsbSession.open(usb, device).getOrNull() }
+            val camera = session.value
+            if (s?.hasAudio == true) audio.setUsbActive(false)
+            val started = withContext(Dispatchers.IO) {
+                if (s?.hasAudio != true) return@withContext false
+                camera?.stopAudio()
+                s.startAudio(AudioEngine.RATE, audio.usbListener) != null
+            }
+            if (exiting) {
+                withContext(Dispatchers.IO) { s?.close() }
+                audioDeviceOpening = false
+                return@launch updateAudio()
+            }
+            val attached = devices.value.any { it.deviceName == device.deviceName }
+            if (started && attached) {
                 audioSession = s
+                audioDeviceOpening = false
                 audio.setUsbActive(true)
                 CameraService.start(app)
-                messages.tryEmit("Using ${s.displayName} for audio")
-            } else s.close()
-            withContext(Dispatchers.Main) { updateAudio() }
+                messages.tryEmit("Using ${s!!.displayName} for audio")
+            } else {
+                if (attached) {
+                    failedAudioDevices += device.deviceName
+                    messages.tryEmit("${device.productName ?: "The USB audio device"} could not be opened. Pick it under USB devices to try again.")
+                }
+                withContext(Dispatchers.IO) { s?.close() }
+                audioDeviceOpening = false
+            }
+            updateAudio()
         }
     }
 
@@ -550,8 +592,13 @@ class CameraController(val app: Application) {
         val s = audioSession ?: return
         audioSession = null
         audio.setUsbActive(false)
-        scope.launch(Dispatchers.IO) { s.stopAudio(); s.close() }
-        updateAudio()
+        // Until it is closed, nothing can open it again.
+        audioDeviceOpening = true
+        scope.launch {
+            withContext(Dispatchers.IO) { s.stopAudio(); s.close() }
+            audioDeviceOpening = false
+            updateAudio()
+        }
     }
 
     val audioDeviceName: String? get() = audioSession?.displayName
@@ -620,6 +667,9 @@ class CameraController(val app: Application) {
     private fun onMotion() {
         lastMotionAt = System.currentTimeMillis()
         if (!motionEnabled.value || recorder.isRecording) return
+        // A recording that just failed would fail again, many times a second.
+        val failed = recorder.failedAt
+        if (failed != 0L && SystemClock.elapsedRealtime() - failed < settings[Keys.motionTimeoutSeconds] * 1000L) return
         scope.launch {
             if (recorder.isRecording || !motionEnabled.value) return@launch
             recorder.start(motion = true)
@@ -639,12 +689,13 @@ class CameraController(val app: Application) {
         scope.launch(Dispatchers.IO) {
             val entry = storage.list().firstOrNull { it.name == name } ?: return@launch
             val descriptor = storage.open(entry)
-            val failure = if (descriptor == null) "file not found"
-            else descriptor.use { pfd -> FileInputStream(pfd.fileDescriptor).use { FtpUploader.upload(settings, name, it) } }
+            val result = if (descriptor == null) UploadResult("file not found", false)
+            else descriptor.use { pfd -> FileInputStream(pfd.fileDescriptor).use { FtpUploader.upload(settings, name, it, pfd.statSize) } }
             when {
-                failure != null -> messages.tryEmit("FTP upload failed: $failure")
-                settings[Keys.ftpDeleteAfterUpload] -> storage.delete(entry)
-                else -> messages.tryEmit("Uploaded $name")
+                result.failure != null -> messages.tryEmit("FTP upload failed: ${result.failure}")
+                !settings[Keys.ftpDeleteAfterUpload] -> messages.tryEmit("Uploaded $name")
+                result.confirmed -> storage.delete(entry)
+                else -> messages.tryEmit("Uploaded $name. It stays on the phone, because its size on the server could not be checked.")
             }
         }
     }
@@ -936,6 +987,7 @@ class CameraController(val app: Application) {
 
     fun onActivityVisible(visible: Boolean) {
         activityVisible.value = visible
+        if (visible) exiting = false
         applyInsets()
         updateAudio()
     }
@@ -946,6 +998,7 @@ class CameraController(val app: Application) {
     /** Stops everything and closes the camera (the notification's Stop action, or Exit). */
     fun shutdown() {
         exitRequests.tryEmit(Unit)
+        exiting = true
         scope.launch {
             lock.withLock { closeLocked() }
             closeAudioDevice()

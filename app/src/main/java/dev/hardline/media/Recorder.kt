@@ -3,7 +3,11 @@ package dev.hardline.media
 import android.media.MediaCodec
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import dev.hardline.core.Keys
 import dev.hardline.core.Settings
@@ -45,16 +49,21 @@ class Recorder(
     private var audioTrack = -1
     private var needKey = true
     private var split = false
-    private var baseUs = 0L
-    private var gapUs = 0L
-    private var gapStartUs = 0L
-    private var lastVideoUs = -1L
-    private var lastAudioUs = -1L
+    private val timeline = SegmentTimeline()
     private var bytes = 0L
     private var segmentBytes = 0L
     private var segmentStartMs = 0L
     private var lastStateMs = 0L
     private var openFailed = false
+    private var writeFailed = false
+    private var lastSpaceCheckMs = 0L
+    private var spaceKnown = false
+    private var session = 0
+    private var ended = false
+
+    /** When a recording last stopped by itself, by [SystemClock.elapsedRealtime]; 0 if none did. */
+    @Volatile var failedAt = 0L
+        private set
     private val info = MediaCodec.BufferInfo()
 
     val isRecording: Boolean get() = active
@@ -71,13 +80,17 @@ class Recorder(
             pausedTotalMs = 0
             bytes = 0
             openFailed = false
+            ended = false
+            session++
             videoConfig = null
             audioConfig = null
+            timeline.reset()
             state.value = RecordingState(startedMs, 0, false, motion, "")
         }
         video.subscribe(this)
         if (expectAudio) audio.subscribe(this)
         if (video.lastError != null) {
+            failedAt = SystemClock.elapsedRealtime()
             onError("Recording could not start: ${video.lastError}")
             stop()
             return false
@@ -90,12 +103,26 @@ class Recorder(
             if (!active) return
             active = false
         }
-        video.unsubscribe(this)
-        audio.unsubscribe(this)
-        synchronized(lock) {
-            closeFile()
-            state.value = null
+        try {
+            video.unsubscribe(this)
+            audio.unsubscribe(this)
+        } finally {
+            synchronized(lock) {
+                closeFile()
+                state.value = null
+            }
         }
+    }
+
+    /**
+     * Stops a recording that cannot go on. Stopping waits for the pipeline, which may itself be waiting
+     * for the encoder, so it must not happen on the encoder's thread, where packets arrive.
+     */
+    private fun end() {
+        ended = true
+        failedAt = SystemClock.elapsedRealtime()
+        val ending = session
+        Handler(Looper.getMainLooper()).post { if (synchronized(lock) { session == ending }) stop() }
     }
 
     fun setPaused(value: Boolean): Unit = synchronized(lock) {
@@ -110,10 +137,18 @@ class Recorder(
         publish(force = true)
     }
 
-    override fun onVideoConfig(config: VideoConfig) = synchronized(lock) { videoConfig = config }
+    override fun onVideoConfig(config: VideoConfig): Unit = synchronized(lock) {
+        // A track keeps the format it was made with, so another codec or size needs another file.
+        if (muxer != null && videoConfig?.fits(config) == false) {
+            closeFile()
+            video.requestKeyFrame()
+        }
+        videoConfig = config
+    }
+
     override fun onAudioConfig(config: AudioConfig) = synchronized(lock) { audioConfig = config }
 
-    private fun openFile(): Boolean {
+    private fun openFile(mayTrim: Boolean = true): Boolean {
         val vc = videoConfig?.format ?: return false
         // Give the audio encoder a moment to announce its format, then go on without sound.
         if (expectAudio && audioConfig?.format == null && SystemClock.elapsedRealtime() - startedMs < 1500 && muxer == null && bytes == 0L) return false
@@ -124,6 +159,17 @@ class Recorder(
             onError("Could not create the recording file. Check the storage location in Settings.")
             return false
         }
+        val free = Storage.freeBytes(out.descriptor.fileDescriptor)
+        if (free != null && free < MIN_FREE) {
+            out.finish(keep = false)
+            if (mayTrim && settings[if (motion) Keys.motionLoopRecording else Keys.loopRecording]) {
+                trim(null)
+                return openFile(mayTrim = false)
+            }
+            openFailed = true
+            onError("There is too little free space to record.")
+            return false
+        }
         return try {
             val m = MediaMuxer(out.descriptor.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             videoTrack = m.addTrack(vc)
@@ -132,10 +178,11 @@ class Recorder(
             muxer = m
             output = out
             needKey = true
-            lastVideoUs = -1
-            lastAudioUs = -1
+            timeline.reset()
             segmentBytes = 0
-            gapUs = 0
+            writeFailed = false
+            spaceKnown = false
+            split = false
             segmentStartMs = SystemClock.elapsedRealtime()
             publish(force = true)
             true
@@ -148,23 +195,58 @@ class Recorder(
         }
     }
 
-    private fun closeFile() {
-        val m = muxer ?: return
+    /** Returns the file if it was kept. */
+    private fun closeFile(): Storage.Output? {
+        val m = muxer ?: return null
         val out = output
         muxer = null
         output = null
-        val ok = segmentBytes > 0 && runCatching { m.stop() }.isSuccess
+        val stopped = runCatching { m.stop() }.isSuccess
         runCatching { m.release() }
-        out?.finish(keep = ok)
-        if (ok && out != null) onFileFinished(out.name, out.uri, motion)
+        // A file that could not be finished is kept, because it may still be repaired, but it is not uploaded.
+        out?.finish(keep = segmentBytes > 0)
+        if (out == null || segmentBytes == 0L) return null
+        // Stopping can succeed without the index when an earlier write has failed.
+        if (stopped && !writeFailed) onFileFinished(out.name, out.uri, motion) else onError("${out.name} could not be finished and may not play.")
+        return out
+    }
+
+    /** Whether the file can take more. Android 8 to 10 do not report failed writes, so space and size are checked as well. */
+    private fun canWrite(): Boolean {
+        if (writeFailed) return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSpaceCheckMs < 1000) return true
+        lastSpaceCheckMs = now
+        val fd = output?.descriptor?.fileDescriptor ?: return true
+        val free = Storage.freeBytes(fd)
+        val size = if (Build.VERSION.SDK_INT <= 29) runCatching { Os.fstat(fd).st_size }.getOrNull() else null
+        val health = health(free, spaceKnown, segmentBytes, size)
+        spaceKnown = free != null
+        if (health == Health.LOST) writeFailed = true
+        return health == Health.GOOD
+    }
+
+    /** Ends a file that cannot grow any further and goes on in a new one, for which loop mode makes room. */
+    private fun recover(): Boolean {
+        val retry = segmentBytes > MIN_SEGMENT || segmentBytes == bytes && bytes > 0
+        val finished = closeFile()
+        if (retry) {
+            trim(finished)
+            if (openFile()) {
+                video.requestKeyFrame()
+                return true
+            }
+        }
+        onError("Recording stopped, because the file could not be continued. The storage may be full, or it was removed.")
+        return false
     }
 
     override fun onVideoPacket(packet: VideoPacket) {
         var failed = false
         synchronized(lock) {
-            if (!active) return
+            if (!active || ended) return
             if (paused) {
-                if (gapStartUs == 0L) gapStartUs = packet.ptsUs
+                timeline.pause(packet.ptsUs)
                 return
             }
             if (muxer == null && !openFile()) {
@@ -172,23 +254,19 @@ class Recorder(
             }
             if (!failed && split && packet.key) {
                 split = false
-                closeFile()
-                trim()
+                trim(closeFile())
                 if (!openFile()) failed = true
             }
             if (!failed) {
                 if (needKey) {
                     if (!packet.key) return
                     needKey = false
-                    if (lastVideoUs < 0) baseUs = packet.ptsUs
-                    if (gapStartUs != 0L) {
-                        gapUs += packet.ptsUs - gapStartUs
-                        gapStartUs = 0
-                    }
+                    timeline.resume(packet.ptsUs)
                 }
-                val pts = maxOf(packet.ptsUs - baseUs - gapUs, lastVideoUs + 1)
-                lastVideoUs = pts
-                write(videoTrack, packet.data, pts, packet.key)
+                write(videoTrack, packet.data, timeline.video(packet.ptsUs), packet.key)
+                if (!canWrite()) failed = !recover()
+            }
+            if (!failed) {
                 val now = SystemClock.elapsedRealtime()
                 val minutes = settings[if (motion) Keys.motionSegmentMinutes else Keys.segmentMinutes]
                 if (!split && ((minutes > 0 && now - segmentStartMs >= minutes * 60_000L) || (settings[Keys.fourGbLimit] && segmentBytes > FAT32_GUARD))) {
@@ -197,15 +275,14 @@ class Recorder(
                 }
                 publish(force = false)
             }
+            if (failed) end()
         }
-        if (failed) stop()
     }
 
     override fun onAudioPacket(packet: AudioPacket): Unit = synchronized(lock) {
-        if (!active || paused || muxer == null || needKey || audioTrack < 0) return
-        val pts = maxOf(packet.ptsUs - baseUs - gapUs, lastAudioUs + 1)
+        if (!active || ended || paused || muxer == null || needKey || audioTrack < 0) return
+        val pts = timeline.audio(packet.ptsUs)
         if (pts < 0) return
-        lastAudioUs = pts
         write(audioTrack, packet.data, pts, true)
     }
 
@@ -216,16 +293,18 @@ class Recorder(
             bytes += data.size
             segmentBytes += data.size
         } catch (e: Exception) {
-            Log.w(TAG, "write failed: ${e.message}")
+            if (!writeFailed) Log.w(TAG, "write failed: ${e.message}")
+            // A sample the muxer does not like costs one sample; anything else means the file has ended.
+            if (e !is IllegalArgumentException) writeFailed = true
         }
     }
 
-    /** Loop recording: make room before the next segment. */
-    private fun trim() {
+    /** Loop recording: make room before the next segment, without touching the one just [finished]. */
+    private fun trim(finished: Storage.Output?) {
         val loop = settings[if (motion) Keys.motionLoopRecording else Keys.loopRecording]
         if (!loop) return
         val limitGb = settings[if (motion) Keys.motionSpaceLimitGb else Keys.spaceLimitGb]
-        storage.trim(motion, limitGb * 1_000_000_000L, 500_000_000L, output?.name)
+        storage.trim(motion, limitGb * 1_000_000_000L, 500_000_000L, finished)
     }
 
     private fun publish(force: Boolean) {
@@ -239,5 +318,25 @@ class Recorder(
     companion object {
         private const val TAG = "Recorder"
         private const val FAT32_GUARD = 3_500_000_000L
+        /** Enough for the index that is written when a file is closed. */
+        private const val MIN_FREE = 50_000_000L
+        /** A shorter file means that starting a new one did not help. */
+        private const val MIN_SEGMENT = 1_000_000L
+        /** More than the muxer ever holds back; a file this far behind has stopped growing. */
+        private const val MAX_UNWRITTEN = 32_000_000L
+
+        internal enum class Health { GOOD, FULL, LOST }
+
+        /**
+         * The state of a file that [written] bytes were handed to. [free] is the space on its volume, null if
+         * it cannot be read, and [size] the size of the file where failed writes are not reported. [Health.FULL]
+         * leaves room to finish the file; [Health.LOST] means that some of it never got there.
+         */
+        internal fun health(free: Long?, spaceKnown: Boolean, written: Long, size: Long?): Health = when {
+            free == null && spaceKnown -> Health.LOST
+            size != null && written - size >= MAX_UNWRITTEN -> Health.LOST
+            free != null && free < MIN_FREE -> Health.FULL
+            else -> Health.GOOD
+        }
     }
 }

@@ -128,6 +128,7 @@ object Keys {
     val ftpUploadMotion = Pref("ftp_upload_motion", false)
     val ftpUploadManual = Pref("ftp_upload_manual", false)
     val ftpDeleteAfterUpload = Pref("ftp_delete_after_upload", false)
+    val ftpAnyCertificate = Pref("ftp_any_certificate", false)
 
     // Buttons
     val cameraButtonAction = Pref("camera_button_action", 3)   // 0 none, 1 record, 2 burst, 3 one picture
@@ -217,6 +218,16 @@ class Settings(context: Context) {
         val l = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> listener(key) }
         prefs.registerOnSharedPreferenceChangeListener(l)
         return l
+    }
+
+    private val forever = ArrayList<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    /**
+     * Like [onChange], for a listener that stays as long as the app. The preferences hold listeners
+     * weakly, and a field that is never read does not survive R8, so this keeps the reference.
+     */
+    fun onChangeForever(listener: (String?) -> Unit) {
+        forever += onChange(listener)
     }
 
     /** Per-device saved state (format, control values, view orientation), keyed by USB identity. */

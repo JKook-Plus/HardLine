@@ -61,16 +61,14 @@ class OverlayManager(
     init {
         pipeline.imageLayers += listOf(watermark, text, marquee)
         pipeline.beforeCompose = ::update
-        settings.onChange { key ->
+        settings.onChangeForever { key ->
             dirty = true
             if (key == Keys.watermarkUri.key || key == Keys.watermark.key) loadWatermark()
             if (key == Keys.osdLocation.key || key == Keys.osdSpeed.key || key == Keys.exifLocation.key) updateLocationUse()
-        }.also { keepListener = it }
+        }
         loadWatermark()
         updateLocationUse()
     }
-
-    private var keepListener: Any? = null
 
     fun updateLocationUse() {
         location.setActive(settings[Keys.osdLocation] || settings[Keys.osdSpeed] || settings[Keys.exifLocation])

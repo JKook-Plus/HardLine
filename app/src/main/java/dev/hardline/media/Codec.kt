@@ -31,7 +31,11 @@ class VideoPacket(val data: ByteArray, val ptsUs: Long, val key: Boolean)
  * Stream parameters. [sets] holds the raw parameter sets without start codes: SPS, PPS for H.264;
  * VPS, SPS, PPS for HEVC; the sequence-header OBU for AV1. [format] is what a muxer needs.
  */
-class VideoConfig(val codec: VideoCodec, val width: Int, val height: Int, val sets: List<ByteArray>, val format: MediaFormat?)
+class VideoConfig(val codec: VideoCodec, val width: Int, val height: Int, val sets: List<ByteArray>, val format: MediaFormat?) {
+    /** Whether packets of [other] can go on in a track that was made for this. AV1 encoders may announce a format without its header. */
+    fun fits(other: VideoConfig) = codec == other.codec && width == other.width && height == other.height &&
+        (sets.isEmpty() || other.sets.isEmpty() || sets.size == other.sets.size && sets.indices.all { sets[it].contentEquals(other.sets[it]) })
+}
 
 class AudioPacket(val data: ByteArray, val ptsUs: Long)
 class AudioConfig(val sampleRate: Int, val channels: Int, val specific: ByteArray, val format: MediaFormat?)
