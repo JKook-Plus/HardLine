@@ -26,6 +26,8 @@ jobs:
           java-version: 21
 
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
       # libusb and libuvc, as fetched and patched by scripts/fetch-deps.sh
       - uses: actions/cache@v6
